@@ -192,6 +192,15 @@ def wifi_connect():
     return ip
 
 
+def has_saved_wifi():
+    """True when NVS holds an SSID, i.e. this device has been onboarded before."""
+    try:
+        buf = bytearray(_BUFFER_SIZE)
+        return esp32.NVS(_NVS_NAME).get_blob("SSID", buf) > 0
+    except Exception:
+        return False
+
+
 # save wifi credentials to nvs
 def set_wifi(SSID, SECURITY, PASSWORD=None):
     try:

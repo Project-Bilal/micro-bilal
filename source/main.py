@@ -1,5 +1,6 @@
 from utils import (
     wifi_connect,
+    has_saved_wifi,
     wifi_scan,
     led_toggle,
     get_mac,
@@ -54,6 +55,19 @@ def startup():
 
     led_toggle()
     ip = wifi_connect()
+    # A device that has been onboarded keeps trying before falling back to BLE.
+    # One failed connect used to strand it in BLE mode for good, with no way
+    # back short of a power cycle (My Azan, 2026-11-01, after a remote reboot).
+    # Each round is wifi_connect's own two attempts (~40s); with these waits
+    # the worst case is about 4 minutes. A fresh device has no saved SSID and
+    # still goes straight to BLE. The WDT is not running yet at this point.
+    if not ip and has_saved_wifi():
+        for wait in (10, 30, 60):
+            print("WiFi: boot connect failed, retrying in %ds..." % wait)
+            time.sleep(wait)
+            ip = wifi_connect()
+            if ip:
+                break
     if ip:
         print("connected: ", ip)
         _sync_time()
