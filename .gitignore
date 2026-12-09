@@ -8,4 +8,4 @@ PRODUCTION_SETUP.md
 package_flash_kit.sh
 flash_kit/
 flash_kit.zip
-production_setup.txt
+production_setup.txt__pycache__/
