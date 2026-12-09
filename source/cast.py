@@ -126,6 +126,8 @@ class Chromecast(object):
         self.t_session = 0
         self.t_volume = 0
         self.t_ack = 0
+        # Firmware 1.20: the MEDIA_STATUS media_state() based its answer on.
+        self.recheck_status = None
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.settimeout(timeout_s)
         self.s = None
@@ -436,6 +438,69 @@ class Chromecast(object):
         self.last_error = ERR_NO_MEDIA_ACK
         self.t_ack += self._ticks_diff(self._ticks_ms(), start)
         return False
+
+    def media_state(self, timeout_ms=10000):
+        """Ask the speaker whether our media is playing right now.
+
+        Firmware 1.20. Meant for a FRESH connection, opened after a play's own
+        connection gave up waiting for a media ack. On 2026-12-08 and 12-09
+        Kirkland reported no_media_ack twice while the audio audibly played,
+        and both times the play's socket had received nothing at all on the
+        media namespace, not even the reply to GET_STATUS. A new connection
+        does not share whatever broke the old one, and GET_STATUS changes
+        nothing on the speaker, so asking cannot interrupt audio.
+
+        Polls, because right after LOAD the receiver can still report an empty
+        status while it buffers. It has to run WHILE the audio plays: measured
+        on the Kirkland Hub 2026-12-09, a fresh connection sees PLAYING
+        mid-clip, and an empty status a few seconds after the clip ends. No
+        FINISHED state is kept, so a short clip that already ended reads the
+        same as one that never started, and stays a failure.
+
+        __init__ already sent CONNECT and a receiver GET_STATUS. Returns:
+          "playing" - PLAYING, BUFFERING or PAUSED: the media is loaded and going
+          "idle"    - the receiver is up with nothing loaded, or IDLE
+          "no_app"  - the Default Media Receiver is not running at all
+          "unknown" - nothing conclusive came back in time
+        Only "playing" counts as played, so this can only remove a false alarm.
+        """
+        self.recheck_status = None
+        start = self._ticks_ms()
+        transport_id = None
+        state = "unknown"
+        last_ask = start
+        while self._ticks_diff(self._ticks_ms(), start) < timeout_ms:
+            if (transport_id is not None
+                    and self._ticks_diff(self._ticks_ms(), last_ask) >= 1500):
+                self._send(_frame(_NS_MEDIA, b'{"type":"GET_STATUS","requestId":6}',
+                                  dest=transport_id))
+                last_ask = self._ticks_ms()
+            try:
+                msg = self.read_message()
+            except OSError:
+                time.sleep(0.2)
+                continue
+            if self._maybe_pong(msg):
+                continue
+            if transport_id is None and b'"type":"RECEIVER_STATUS"' in msg:
+                if _DEFAULT_MEDIA_APP_ID not in msg:
+                    return "no_app"
+                transport_id = self._extract(msg, b'"transportId":"')
+                if not transport_id:
+                    return "unknown"
+                self._send(_frame(_NS_CONN, b'{"type":"CONNECT"}', dest=transport_id))
+                self._send(_frame(_NS_MEDIA, b'{"type":"GET_STATUS","requestId":6}',
+                                  dest=transport_id))
+                last_ask = self._ticks_ms()
+                continue
+            if transport_id is not None and b'"type":"MEDIA_STATUS"' in msg:
+                self.recheck_status = self._payload(msg, _MAX_STATUS_SAMPLE)
+                if _EMPTY_STATUS not in msg and (
+                        any(s in msg for s in _PLAYING_STATES)
+                        or b'"playerState":"PAUSED"' in msg):
+                    return "playing"
+                state = "idle"
+        return state
 
     @staticmethod
     def _extract(msg, key):

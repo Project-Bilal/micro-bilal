@@ -689,6 +689,49 @@ class MQTTHandler(object):
                     tags="warning",
                 )
 
+    def _recheck_playing(self, device, ip, port):
+        """Close the play's connection and ask the speaker, on a new one,
+        whether our media is playing. Returns a short state for the
+        diagnostic: playing, idle, no_app, unknown, or error:<what>."""
+        import gc
+        import network
+        from cast import Chromecast
+        try:
+            if device:
+                device.disconnect()
+        except Exception:
+            pass
+        gc.collect()
+        state = "unknown"
+        for attempt in (0, 1):
+            probe = None
+            try:
+                self._feed_wdt()
+                probe = Chromecast(ip, port)
+                return probe.media_state()
+            except Exception as e:
+                state = "error:%s" % (_connect_error(e) or type(e).__name__)
+            finally:
+                if probe:
+                    try:
+                        probe.disconnect()
+                    except Exception:
+                        pass
+                probe = None
+                gc.collect()
+                self._feed_wdt()
+            if attempt == 0:
+                wlan = network.WLAN(network.STA_IF)
+                if wlan.isconnected():
+                    return state
+                print("MQTT: WiFi down during recheck, reconnecting first")
+                from utils import wifi_connect
+                if not wifi_connect():
+                    return state + "+wifi_down"
+                self._post_cast_reconnect = True
+                self._feed_wdt()
+        return state
+
     def play(self, url, ip, port, vol, label="audio"):
         import gc
         device = None
@@ -778,12 +821,15 @@ class MQTTHandler(object):
             if not playback_confirmed:
                 retried = True
                 if reason == "no_media_ack":
-                    # Media was already handed over and is probably playing.
-                    # Listen longer on the SAME connection — re-sending LOAD
-                    # would restart audio mid-adhan.
-                    print("MQTT: no ack yet, listening for another window")
-                    self._feed_wdt()
-                    playback_confirmed = device.wait_for_media_ack(8000)
+                    # Media was already handed over. Re-sending LOAD would
+                    # restart audio mid-adhan, so this is settled by asking the
+                    # speaker on a fresh connection, below, once the diagnostic
+                    # for this connection has been captured. Up to 1.19 this
+                    # listened a second 8s window on the SAME socket instead,
+                    # which did not rescue a single play in the 400 before this
+                    # release, and used up the time in which a short reminder is
+                    # still playing and can be seen to be.
+                    print("MQTT: no ack in the first window")
                 else:
                     # no_session (or unknown): nothing was ever requested, so a
                     # fresh connection can't interrupt anything.
@@ -815,6 +861,26 @@ class MQTTHandler(object):
                 diag = diag_fn() if diag_fn else ""
             except Exception:
                 diag = ""
+
+            # Firmware 1.20. No media ack. Before calling that silence, ask the
+            # speaker directly on a new connection. Kirkland reported
+            # no_media_ack on 2026-12-08 (Isha) and 2026-12-09 (Asr reminder)
+            # while the audio audibly played: the play's socket had gone deaf,
+            # not the speaker. Only "playing" overturns the failure, so a real
+            # silent play still reports silent. The original connection is
+            # closed first, because two TLS sessions at once is exactly the
+            # internal-DRAM pressure that kills casting. If WiFi itself dropped
+            # (Kirkland's did mid-cast repeatedly in December 2026) it is
+            # brought back first, which still catches a full-length adhan.
+            # Never allowed to turn a result into a crash.
+            if not playback_confirmed and reason == "no_media_ack":
+                state = self._recheck_playing(device, ip, port)
+                device = None
+                print("MQTT: recheck after no ack -> %s" % state)
+                diag = (diag + " recheck=%s" % state).strip()
+                if state == "playing":
+                    playback_confirmed = True
+                    reason = None
 
             if playback_confirmed:
                 self._play_confirmed_count += 1

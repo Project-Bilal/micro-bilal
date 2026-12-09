@@ -1,2 +1,2 @@
 # Firmware version info
-FIRMWARE_VERSION = "1.19"
+FIRMWARE_VERSION = "1.20"
