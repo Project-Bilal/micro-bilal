@@ -128,6 +128,8 @@ class Chromecast(object):
         self.t_ack = 0
         # Firmware 1.20: the MEDIA_STATUS media_state() based its answer on.
         self.recheck_status = None
+        # Bytes of a frame read so far, kept across read timeouts (1.21).
+        self._rx = bytearray()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.settimeout(timeout_s)
         self.s = None
@@ -162,25 +164,38 @@ class Chromecast(object):
                 break
             total += n
 
-    def _read_exact(self, n):
-        """Read exactly n bytes or raise (handles partial reads)."""
-        chunks = bytearray()
-        got = 0
-        while got < n:
-            chunk = self.s.read(n - got)
+    def _fill(self, n):
+        """Grow the receive buffer to n bytes or raise.
+
+        Firmware 1.21. Every caller treats an OSError from a read as "nothing
+        yet, try again", because the socket has a 3s timeout and the speaker is
+        often quiet for longer than that. Until 1.21 the bytes already read
+        when a timeout hit mid-frame were thrown away with the exception, so
+        the retry started reading in the middle of a frame: a garbage length,
+        "invalid cast frame size", and every message after that unreadable for
+        the rest of the play. That is a socket that has gone deaf while the
+        speaker plays on, the false no_media_ack Kirkland reported on
+        2026-12-08 and 12-09. Partial bytes now stay in self._rx across the
+        exception, so the next call resumes where this one stopped."""
+        while len(self._rx) < n:
+            chunk = self.s.read(n - len(self._rx))
             if not chunk:
                 raise OSError("socket closed while reading")
-            chunks.extend(chunk)
-            got += len(chunk)
-        return bytes(chunks)
+            self._rx.extend(chunk)
 
     def read_message(self, max_size=65536):
         """Read one Cast message (4-byte size + protobuf body)."""
-        size_bytes = self._read_exact(4)
-        siz = unpack(">I", size_bytes)[0]
+        self._fill(4)
+        siz = unpack(">I", bytes(self._rx[:4]))[0]
         if siz <= 0 or siz > max_size:
+            # Framing is lost and nothing in the stream can restore it. Drop
+            # the buffer so the error is not raised again on the same bytes.
+            self._rx = bytearray()
             raise OSError("invalid cast frame size: %d" % siz)
-        return self._read_exact(siz)
+        self._fill(4 + siz)
+        msg = bytes(self._rx[4 : 4 + siz])
+        self._rx = bytearray()
+        return msg
 
     @staticmethod
     def _msg_type(msg):
